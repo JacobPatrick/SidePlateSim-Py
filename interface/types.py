@@ -16,6 +16,9 @@ class GearParams:
 
 @dataclass
 class IterationParameters:
+    initial_z: float
+    initial_roll: float
+    initial_pitch: float
     base_step_size: float
     max_step_size: float
     min_step_size: float

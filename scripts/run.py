@@ -4,7 +4,10 @@ import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import numpy as np
-from src.postproc.visualize import plot_gear_pressure_distribution
+from src.postproc.visualize import (
+    plot_gear_pressure_distribution,
+    plot_cavity_and_film_pressure_distribution,
+)
 from src.config.config import load_config
 from interface.types import (
     GearProfilePath,
@@ -25,7 +28,6 @@ from utils.calc_film_params import calc_film_params
 from utils.math_tools import euler_to_quaternion
 from utils.simulation_logger import SimulationLogger
 
-
 # def smooth_loading(t, load):
 #     ratio = np.clip(t / 1e-2, 0, 1)
 #     return ratio * load
@@ -34,6 +36,15 @@ from utils.simulation_logger import SimulationLogger
 def main():
     # 1. 读取配置文件，计算固定的参数
     params = load_config('SimParams_2')
+    params.iteration.log_path = os.environ.get(
+        'SIDEPLATE_LOG_PATH', params.iteration.log_path
+    )
+    params.iteration.equilibrium_max_evaluations = int(
+        os.environ.get(
+            'SIDEPLATE_EQUILIBRIUM_MAX_EVAL',
+            params.iteration.equilibrium_max_evaluations,
+        )
+    )
 
     # 齿轮参数
     rotation_speed = np.float64(params.gear.rotation_speed)
@@ -58,13 +69,22 @@ def main():
         m=m, barycenter=barycenter, Ic=Ic, g_vec=g_vec
     )
 
+    # 侧板初始状态
+    init_z = float(params.iteration.initial_z)
+    init_roll = float(params.iteration.initial_roll)
+    init_pitch = float(params.iteration.initial_pitch)
+
     # 2. 初始化迭代控制器、迭代参数与求解器
     controller = AdaptiveTimeStepController(
         dt_init=base_dt, dt_max=max_dt, dt_min=min_dt
     )
 
+    # 仿真初始时间与侧板状态
     t = 0.0
-    z, roll, pitch = 2.2e-06, 5e-5, 0.0
+    z = float(os.environ.get('SIDEPLATE_INITIAL_Z', init_z))
+    roll = float(os.environ.get('SIDEPLATE_INITIAL_ROLL', init_roll))
+    pitch = float(os.environ.get('SIDEPLATE_INITIAL_PITCH', init_pitch))
+
     q = euler_to_quaternion(roll, pitch, 0.0)
     state = SidePlateState(
         p=np.array([0.0, 0.0, z]),
@@ -96,12 +116,29 @@ def main():
     drive_mesh = None
     slave_mesh = None
     new_state = None
-    F_balance = 6.5e3
-    M_balance = 91.0
+    F_balance = float(os.environ.get('SIDEPLATE_F_BALANCE', '10500'))
+    M_balance = float(os.environ.get('SIDEPLATE_M_BALANCE_X', '150'))
     non_film_force_torque = ForceTorque(
         F=np.array([0.0, 0.0, -F_balance]),
         M=np.array([M_balance, 0.0, 0.0]),
     )
+
+    def external_load(drive_p_lst, slave_p_lst):
+        chamber = mock_lpm.pressure_load(
+            drive_p_lst,
+            slave_p_lst,
+            drive_mesh_generator.current_gear_poly,
+            slave_mesh_generator.current_gear_poly,
+        )
+        chamber_force = np.array([0.0, 0.0, chamber.F])
+        chamber_moment = np.cross(
+            np.array([*chamber.center, 0.0]) - barycenter,
+            chamber_force,
+        )
+        return ForceTorque(
+            F=non_film_force_torque.F + chamber_force,
+            M=non_film_force_torque.M + chamber_moment,
+        )
 
     def build_fsi_solver(
         drive_mesh,
@@ -144,22 +181,32 @@ def main():
                 drive_p_lst,
                 slave_p_lst,
             ),
-            non_film_force_torque,
+            external_load(drive_p_lst, slave_p_lst),
             max_evaluations=params.iteration.equilibrium_max_evaluations,
         )
+        initial_state = state
         state, equilibrium_info = equilibrium_solver.solve(state)
         if not equilibrium_info.success:
-            raise RuntimeError(
-                "初始静力平衡求解失败: "
-                f"{equilibrium_info.message}; "
-                f"残差={equilibrium_info.residual}"
+            if os.environ.get('SIDEPLATE_ALLOW_UNEQUILIBRATED') == '1':
+                state = initial_state
+                print(
+                    '初始静力平衡未收敛，从配置的初始状态开始仿真: '
+                    f'{equilibrium_info.message}; '
+                    f'残差={equilibrium_info.residual}'
+                )
+            else:
+                raise RuntimeError(
+                    "初始静力平衡求解失败: "
+                    f"{equilibrium_info.message}; "
+                    f"残差={equilibrium_info.residual}"
+                )
+        else:
+            print(
+                "初始静力平衡求解完成: "
+                f"评估次数={equilibrium_info.num_evaluations}, "
+                f"残差={equilibrium_info.residual}, "
+                f"状态={state}"
             )
-        print(
-            "初始静力平衡求解完成: "
-            f"评估次数={equilibrium_info.num_evaluations}, "
-            f"残差={equilibrium_info.residual}, "
-            f"状态={state}"
-        )
 
     simulation_logger = SimulationLogger(
         params.iteration.log_path,
@@ -180,6 +227,7 @@ def main():
             drive_p_lst,
             slave_p_lst,
         )
+        current_external_load = external_load(drive_p_lst, slave_p_lst)
 
         # 3.2 单步 FSI 求解。失败重试仍处于同一物理时刻，因此复用
         # 当前网格和求解器，只减小时间步。
@@ -189,7 +237,7 @@ def main():
             new_state, solve_info = single_step_fsi_solver.solve(
                 dt=step_dt,
                 state_prev=state,
-                non_film_force_torque=non_film_force_torque,
+                non_film_force_torque=current_external_load,
             )
             if solve_info["success"]:
                 break

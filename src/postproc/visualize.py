@@ -5,6 +5,19 @@ from matplotlib import cm, colors
 from datetime import datetime
 from pathlib import Path
 from mpl_toolkits.axes_grid1 import make_axes_locatable
+from matplotlib.path import Path as MplPath
+from matplotlib.patches import PathPatch
+from matplotlib.collections import LineCollection
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry.polygon import orient
+from shapely.ops import polygonize, unary_union
+
+from src.solver.mock_LPM import (
+    DRIVE_GEAR_CENTER,
+    SLAVE_GEAR_CENTER,
+    GEAR_RADIUS,
+    MockLPM,
+)
 
 
 def plot_shapely_poly(poly, fig_name, mode="save"):
@@ -244,6 +257,160 @@ def plot_gear_pressure_distribution(
         elif mode == "show":
             plt.show()
         plt.close()
+
+
+def _mesh_gear_polygon(mesh):
+    """由网格的边界线段恢复齿轮轮廓（包括内孔）。"""
+    points = np.asarray(mesh.points)
+    edges = [LineString(points[facet]) for facet in mesh.facets]
+    polygons = list(polygonize(edges))
+    if not polygons:
+        raise ValueError("mesh.facets 未构成闭合齿轮轮廓")
+    # polygonize 也会单独返回内孔；网格三角形的重心只落在实体内。
+    centroid = np.mean(points[np.asarray(mesh.elements)[0]], axis=0)
+    gear = [poly for poly in polygons if poly.covers(Point(centroid))]
+    if len(gear) != 1:
+        raise ValueError("无法从 mesh.facets 确定齿轮轮廓")
+    return gear[0]
+
+
+def _cavity_pressure_regions(mesh1, pressures1, mesh2, pressures2):
+    """按压力分界点计算齿腔，排除齿轮端面及其内孔。"""
+    # 齿轮 Polygon 带有内孔；直接做差会把内孔重新算作齿腔。
+    # 用外轮廓填满内孔后做差，端面和内孔均不会获得齿腔压力。
+    gears = unary_union([
+        Polygon(_mesh_gear_polygon(mesh).exterior)
+        for mesh in (mesh1, mesh2)
+    ])
+    halves = (box(0, -1, 1, 1), box(-1, -1, 0, 1))
+    regions = []
+    for pressures, center, half in zip(
+        (pressures1, pressures2),
+        (DRIVE_GEAR_CENTER[:2], SLAVE_GEAR_CENTER[:2]),
+        halves,
+    ):
+        markers = pressures[1:]  # 首项 p0 是内孔压力。
+        if len(markers) < 2:
+            raise ValueError("每个齿轮至少需要两个齿腔压力分界点")
+        circle = Point(center).buffer(GEAR_RADIUS, quad_segs=128)
+        cavity = circle.intersection(half).difference(gears)
+        for i, (coord, pressure) in enumerate(markers):
+            next_coord = markers[(i + 1) % len(markers)][0]
+            sector = MockLPM._sector(center, coord, next_coord)
+            area = cavity.intersection(sector)
+            if not area.is_empty:
+                regions.append((area, float(pressure)))
+    return regions
+
+
+def _add_pressure_polygon(ax, polygon, color, *, fill=True):
+    """绘制带内孔的 Polygon 或 MultiPolygon。"""
+    polygons = polygon.geoms if hasattr(polygon, "geoms") else (polygon,)
+    for part in polygons:
+        if part.is_empty:
+            continue
+        if part.geom_type != "Polygon":
+            if hasattr(part, "geoms"):
+                _add_pressure_polygon(ax, part, color, fill=fill)
+            continue
+        part = orient(part, sign=1.0)
+        vertices, codes = [], []
+        for ring in (part.exterior, *part.interiors):
+            coords = np.asarray(ring.coords)
+            vertices.extend(coords)
+            codes.extend(
+                [MplPath.MOVETO]
+                + [MplPath.LINETO] * (len(coords) - 2)
+                + [MplPath.CLOSEPOLY]
+            )
+        ax.add_patch(PathPatch(
+            MplPath(vertices, codes),
+            facecolor=color if fill else "none",
+            edgecolor="black" if fill else color,
+            linewidth=0.5 if fill else 0.8,
+        ))
+
+
+def _plot_cavity_pressure(mesh1, cavity_pressures1, mesh2, cavity_pressures2,
+                          fig_name, contour, mode, film=None):
+    regions = _cavity_pressure_regions(
+        mesh1, cavity_pressures1, mesh2, cavity_pressures2
+    )
+    values = [pressure for _, pressure in regions]
+    if film is not None:
+        for p in film:
+            values.extend(np.asarray(p, dtype=float).ravel().tolist())
+    if not values:
+        raise ValueError("没有可绘制的压力区域")
+    norm = colors.Normalize(vmin=min(values), vmax=max(values))
+    cmap = plt.get_cmap("jet")
+    fig, ax = plt.subplots(figsize=(12, 6))
+    for area, pressure in regions:
+        color = cmap(norm(pressure))
+        _add_pressure_polygon(ax, area, color, fill=contour != "Only")
+
+    if film is not None:
+        for mesh, p_cells in zip((mesh1, mesh2), film):
+            points = np.asarray(mesh.points)
+            elements = np.asarray(mesh.elements)
+            p_cells = np.asarray(p_cells, dtype=float)
+            if p_cells.shape != (len(elements),):
+                raise ValueError("油膜压力必须与网格单元一一对应")
+            if contour == "Only":
+                centroids = np.mean(points[elements], axis=1)
+                ax.tricontour(centroids[:, 0], centroids[:, 1], p_cells,
+                              levels=8, cmap="jet", norm=norm, linewidths=0.8,
+                              zorder=3)
+            else:
+                triang = mtri.Triangulation(points[:, 0], points[:, 1], elements)
+                ax.tripcolor(triang, facecolors=p_cells, cmap="jet", norm=norm,
+                             shading="flat", zorder=2)
+                if contour == "True":
+                    centroids = np.mean(points[elements], axis=1)
+                    ax.tricontour(centroids[:, 0], centroids[:, 1], p_cells,
+                                  levels=10, colors="black", linewidths=0.8,
+                                  alpha=0.5, zorder=3)
+
+        for mesh in (mesh1, mesh2):
+            boundary = np.asarray(mesh.points)[np.asarray(mesh.facets, dtype=int)]
+            ax.add_collection(LineCollection(
+                boundary, colors="black", linewidths=0.9, zorder=10,
+            ))
+
+    scalar = cm.ScalarMappable(norm=norm, cmap=cmap)
+    scalar.set_array([])
+    divider = make_axes_locatable(ax)
+    cax = divider.append_axes("right", size="3%", pad=0.05)
+    fig.colorbar(scalar, cax=cax, label="Pressure [Pa]")
+    ax.set_aspect("equal")
+    ax.autoscale_view()
+    if mode == "save":
+        fig.subplots_adjust(right=0.88)
+        fig.savefig(
+            f'results/figures/{fig_name}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.png',
+            dpi=300, bbox_inches="tight", pad_inches=0.02,
+        )
+    elif mode == "show":
+        plt.show()
+    plt.close(fig)
+
+
+def plot_cavity_pressure_distribution(
+    mesh1, cavity_pressures1, mesh2, cavity_pressures2,
+    fig_name, contour="False", mode="save",
+):
+    """绘制齿腔压力分布；压力列表使用 MockLPM.solve() 的格式。"""
+    _plot_cavity_pressure(mesh1, cavity_pressures1, mesh2, cavity_pressures2,
+                          fig_name, contour, mode)
+
+
+def plot_cavity_and_film_pressure_distribution(
+    mesh1, p1, cavity_pressures1, mesh2, p2, cavity_pressures2,
+    fig_name, contour="False", mode="save",
+):
+    """在同一色标上绘制齿腔压力与两个齿轮的端面油膜压力。"""
+    _plot_cavity_pressure(mesh1, cavity_pressures1, mesh2, cavity_pressures2,
+                          fig_name, contour, mode, film=(p1, p2))
 
 
 def plot_film_thickness_distribution(

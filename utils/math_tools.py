@@ -154,3 +154,9 @@ def rotate_vector_by_quaternion(q, v):
     )
 
     return (vx_new, vy_new, vz_new)
+
+
+if __name__ == "__main__":
+    roll, pitch, yaw = 0.0000240901471023081, 7.13218880038296E-09, 0.0
+    q = euler_to_quaternion(roll, pitch, yaw)
+    print("四元数:", q)

@@ -75,7 +75,8 @@ class MeshGenerator:
         #     rotated, relief_poly, operation="difference"
         # )
         film_poly = rotated
+        self.current_gear_poly = rotated
         # 1. 划分网格
-        mesh = shapely_to_meshpy(film_poly, max_area=1e-5, markers=p_lst)
+        mesh = shapely_to_meshpy(film_poly, max_area=1e-7, markers=p_lst)
 
         return mesh
